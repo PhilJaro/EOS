@@ -486,7 +486,9 @@ class DeviceSearch:
         result = simulate(self.problem, plan, slot, self._sim.soc_wh[:, slot], thermal)
         self._stats.partial_simulations += 1
         earlier = self._sim.soc_pct[:, :slot]
-        return self.objective.evaluate(plan, result, earlier).total_eur
+        return self.objective.evaluate(
+            plan, result, earlier, self._sim.vehicle_power_w[:, :slot]
+        ).total_eur
 
     def _consider(self, candidate: Plan, kind: str, *, preserve_grid_limit: bool = False) -> bool:
         """The guard: take the candidate if the exact objective falls; return whether it was taken.
@@ -581,12 +583,45 @@ class DeviceSearch:
                 and self.problem.batteries
             ):
                 self._vehicle_frozen_move(ref)
+            if ref.kind == "vehicle" and self.objective.settings.vehicle_restart_eur > 0.0:
+                self._compact_vehicle(ref.index)
         if ref.kind == "appliance":
             self._add_time("appliance", time.perf_counter() - clock)
         changed = self._version != before
         if not changed:
             self._tried[key] = self._version
         return changed
+
+    def _compact_vehicle(self, index: int) -> None:
+        """Offer a contiguous run of the same rates, keeping their order and plug-in window."""
+        row = self._plan.vehicle_charge[index]
+        active = np.flatnonzero(self._sim.vehicle_power_w[index] > 0.0)
+        size = len(active)
+        if size < 2 or active[-1] - active[0] + 1 == size:
+            return
+        available = self.problem.vehicles[index].available
+        rates = row[active]
+        # Try the two edges and the cheapest window first; the exact guard accounts
+        # for storage, PV, the target and any fractional first slot.
+        starts = [
+            start
+            # A run need only overlap the old span, not fit inside it.
+            for start in range(
+                max(0, int(active[0]) - size + 1), min(len(row) - size, int(active[-1])) + 1
+            )
+            if available is None or all(available[start : start + size])
+        ]
+        if not starts:
+            return
+        prices = self.problem.import_price_per_wh
+        cheapest = min(starts, key=lambda start: float(prices[start : start + size] @ rates))
+        for start in dict.fromkeys((cheapest, starts[0], starts[-1])):
+            if self._out_of_time():
+                return
+            candidate = self._plan.copy()
+            candidate.vehicle_charge[index] = 0.0
+            candidate.vehicle_charge[index, start : start + size] = rates
+            self._consider(candidate, "vehicle", preserve_grid_limit=True)
 
     def _vehicle_frozen_move(self, ref: DeviceRef) -> None:
         """Re-plan a vehicle as if the batteries did not discharge, and offer the result to the guard.

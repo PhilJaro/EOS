@@ -29,6 +29,59 @@ from akkudoktoreos.optimization.search.moves import MoveContext
 TOLERANCE = 1e-9
 
 
+@pytest.mark.parametrize(
+    ("price", "gap", "compact"), [(0.0, 0.05, False), (0.01, 0.05, True), (0.01, 10.0, False)]
+)
+def test_restart_tradeoff(price: float, gap: float, compact: bool) -> None:
+    """Only bridge a short gap if the avoided restart penalties justify its cost."""
+    goal = 21.0 + 4 * 2760 * 0.931 / 62000 * 100
+    spec = sc.Vehicle(62000.0, 21.0, 11040.0, 0, 8, goal)
+    problem, objective = sc.build(tiny_series(3, 8), "A", slots=8, batteries=(), vehicles=(spec,))
+    unit = replace(
+        problem.vehicles[0], charge_rates=(0.0, 1.0), charging_efficiency=0.931, max_soc_pct=goal
+    )
+    prices = np.array([26.35, 29, 29, 29, 26.35, 26.35, 26.35 + gap, 26.35])
+    problem = replace(
+        problem,
+        vehicles=(unit,),
+        slot_duration_h=0.25,
+        pv_wh=np.zeros(8),
+        load_wh=np.zeros(8),
+        import_price_per_wh=prices / 100000,
+        feed_in_tariff_per_wh=np.zeros(8),
+    )
+    settings = replace(
+        objective.settings, vehicle_targets=(VehicleTarget(goal, None),), vehicle_restart_eur=price
+    )
+    result = DeviceSearch(problem, Objective(problem, settings)).solve()
+    power = simulate(problem, result.plan).vehicle_power_w[0]
+    np.testing.assert_array_equal(np.flatnonzero(power), [4, 5, 6, 7] if compact else [0, 4, 5, 7])
+    np.testing.assert_allclose(power.sum() * 0.25, 11040.0)
+    assert all(b < a for a, b in zip(result.trace, result.trace[1:]))
+    if compact:
+        # If the plug is unavailable in the gap, the cheaper compact run is infeasible.
+        plugged = tuple(slot != 6 for slot in range(8))
+        blocked = replace(problem, vehicles=(replace(unit, available=plugged),))
+        other = DeviceSearch(blocked, Objective(blocked, settings)).solve()
+        actual = simulate(blocked, other.plan).vehicle_power_w[0]
+        np.testing.assert_array_equal(np.flatnonzero(actual), [0, 4, 5, 7])
+
+        # A longer horizon can leave the last plugged slot idle in the initial proposal.
+        series = sc.make_series(sc.SCENARIO_NAMES[0])
+        long, _ = sc.build(series, "A", slots=192, batteries=(), vehicles=(spec,))
+        long = replace(
+            long,
+            vehicles=(replace(unit, available=long.vehicles[0].available),),
+            pv_wh=np.zeros(192),
+            load_wh=np.zeros(192),
+            import_price_per_wh=np.pad(prices, (0, 184), constant_values=35) / 100000,
+            feed_in_tariff_per_wh=np.zeros(192),
+        )
+        extended = DeviceSearch(long, Objective(long, settings)).solve()
+        power = simulate(long, extended.plan).vehicle_power_w[0]
+        np.testing.assert_array_equal(np.flatnonzero(power), [4, 5, 6, 7])
+
+
 def tiny_series(seed: int, slots: int) -> sc.Series:
     """Return a short synthetic day with PV, a price peak and a varying load."""
     rng = np.random.default_rng(seed)

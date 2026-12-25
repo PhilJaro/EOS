@@ -44,7 +44,39 @@ from akkudoktoreos.optimization.objective import (
 from akkudoktoreos.optimization.tailvalue import tail_plan
 from akkudoktoreos.optimization.terminalvalue import combine_batteries
 
+
+@pytest.mark.parametrize(
+    ("rates", "count"), [([0, 0], 0), ([0.5, 1], 0), ([1, 0, 1], 1), ([1, 0, 1, 0, 1], 2)]
+)
+def test_vehicle_restarts(rates: list[float], count: int) -> None:
+    """Only additional simulated blocks count, separately for each vehicle."""
+    problem = make_problem((battery(),), (vehicle(20.0), vehicle(30.0)))
+    plan = Plan.idle(problem)
+    plan.vehicle_charge[:, : len(rates)] = rates
+    result = simulate(problem, plan)
+    baseline = Objective(problem).evaluate(plan, result)
+    objective = Objective(problem, ObjectiveSettings(vehicle_restart_eur=0.05))
+    single = objective.evaluate(plan, result)
+    batch = objective.evaluate_batch([plan])
+    expected = count * 2 * 0.05
+    assert single.vehicle_restart_penalty_eur == pytest.approx(expected)
+    assert single.balance_eur == baseline.balance_eur
+    assert single.total_eur == pytest.approx(baseline.total_eur + expected)
+    assert batch.vehicle_restart_penalty_eur[0] == pytest.approx(expected)
+    assert batch.total_eur[0] == pytest.approx(single.total_eur)
+    for slot in range(1, len(rates)):
+        suffix = simulate(problem, plan, slot, result.soc_wh[:, slot])
+        partial = objective.evaluate(
+            plan, suffix, result.soc_pct[:, :slot], result.vehicle_power_w[:, :slot]
+        )
+        assert partial.vehicle_restart_penalty_eur == pytest.approx(expected)
+        assert objective.evaluate(plan, suffix).vehicle_restart_penalty_eur == pytest.approx(
+            expected
+        )
+
+
 PARTS = (
+    "vehicle_restart_penalty_eur",
     "balance_eur",
     "terminal_value_eur",
     "vehicle_target_penalty_eur",

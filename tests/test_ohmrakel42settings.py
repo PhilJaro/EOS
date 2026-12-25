@@ -119,6 +119,11 @@ class TestPenalties:
         with pytest.raises(ValidationError, match="penalties.ev_soc_miss"):
             OptimizationCommonSettings(penalties={"ev_soc_miss": price})
 
+    @pytest.mark.parametrize("price", [-1, float("nan"), float("inf")])
+    def test_invalid_restart_price(self, price: float) -> None:
+        with pytest.raises(ValidationError, match="penalties.ev_charge_restart_eur"):
+            OptimizationCommonSettings(penalties={"ev_charge_restart_eur": price})
+
     def test_a_number_as_text_is_converted(self) -> None:
         settings = OptimizationCommonSettings(penalties={"ev_soc_miss": "7.5", "ac_charge_break_even": 0})
         assert settings.penalties == {"ev_soc_miss": 7.5, "ac_charge_break_even": 0}

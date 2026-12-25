@@ -25,6 +25,7 @@ from akkudoktoreos.utils.gridinterpolator import GridInterpolatorBackend
 # Prices of the objective, with their default (see ``OptimizationCommonSettings.penalties``).
 DEFAULT_PENALTIES: dict[str, float | int | str] = {
     "ev_soc_miss": 10,
+    "ev_charge_restart_eur": 0.0,
     "ac_charge_break_even": 1.0,
     "battery_full_charge_miss": 10,
     "battery_reserve_miss": 10,
