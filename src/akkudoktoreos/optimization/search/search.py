@@ -600,27 +600,24 @@ class DeviceSearch:
         if size < 2 or active[-1] - active[0] + 1 == size:
             return
         available = self.problem.vehicles[index].available
-        rates = row[active]
-        # Try the two edges and the cheapest window first; the exact guard accounts
-        # for storage, PV, the target and any fractional first slot.
+        # A run need only overlap the old span, not fit inside it.
+        first = max(0, int(active[0]) - size + 1)
+        last = min(len(row) - size, int(active[-1]))
         starts = [
             start
-            # A run need only overlap the old span, not fit inside it.
-            for start in range(
-                max(0, int(active[0]) - size + 1), min(len(row) - size, int(active[-1])) + 1
-            )
+            for start in range(first, last + 1)
             if available is None or all(available[start : start + size])
         ]
         if not starts:
             return
         prices = self.problem.import_price_per_wh
-        cheapest = min(starts, key=lambda start: float(prices[start : start + size] @ rates))
+        cheapest = min(starts, key=lambda start: prices[start : start + size].sum())
         for start in dict.fromkeys((cheapest, starts[0], starts[-1])):
             if self._out_of_time():
                 return
             candidate = self._plan.copy()
             candidate.vehicle_charge[index] = 0.0
-            candidate.vehicle_charge[index, start : start + size] = rates
+            candidate.vehicle_charge[index, start : start + size] = row[active]
             self._consider(candidate, "vehicle", preserve_grid_limit=True)
 
     def _vehicle_frozen_move(self, ref: DeviceRef) -> None:
