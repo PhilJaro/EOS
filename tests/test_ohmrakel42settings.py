@@ -267,3 +267,9 @@ def test_invalid_legacy_optimizer_settings_leave_the_original_file_in_place(tmp_
     assert not migrate_config_file(config, backup)
     assert config.read_text(encoding="utf8") == original
     assert not backup.exists()
+
+
+@pytest.mark.parametrize("price", [-1, float("nan"), float("inf"), "bad"])
+def test_invalid_restart_price(price: float | str) -> None:
+    with pytest.raises(ValidationError, match="ev_charge_restart_eur"):
+        OptimizationCommonSettings(penalties={"ev_charge_restart_eur": price})

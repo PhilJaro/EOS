@@ -370,6 +370,7 @@ class PlanningRequest(ConfigMixin, MeasurementMixin, PredictionMixin, PydanticBa
             full_charge_targets=tuple(devices.full_charge_targets),
             reserve_targets=tuple(devices.reserve_targets),
             vehicle_miss_eur_per_pct=float(penalties.get("ev_soc_miss", 10)),
+            vehicle_restart_eur=float(penalties.get("ev_charge_restart_eur", 0.0)),
             full_charge_miss_eur_per_pct=float(penalties.get("battery_full_charge_miss", 10)),
             reserve_miss_eur_per_pct_h=float(penalties.get("battery_reserve_miss", 10)),
             ac_break_even_factor=float(penalties.get("ac_charge_break_even", 1.0)),

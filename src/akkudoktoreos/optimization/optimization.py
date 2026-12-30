@@ -1,9 +1,10 @@
 import json
+import math
 from enum import StrEnum
 from typing import Annotated, Any, Literal, Optional, Union
 
 from loguru import logger
-from pydantic import Field, TypeAdapter, computed_field, model_validator
+from pydantic import Field, TypeAdapter, computed_field, field_validator, model_validator
 
 from akkudoktoreos.config.configabc import SettingsBaseModel
 from akkudoktoreos.core.coreabc import documentation_mode, get_ems
@@ -260,6 +261,7 @@ class OptimizationCommonSettings(SettingsBaseModel):
     penalties: dict[str, Union[float, int, str]] = Field(
         default_factory=lambda: dict[str, float | int | str](
             ev_soc_miss=10,
+            ev_charge_restart_eur=0.0,
             ac_charge_break_even=1.0,
             battery_full_charge_miss=10,
             battery_reserve_miss=10,
@@ -269,6 +271,20 @@ class OptimizationCommonSettings(SettingsBaseModel):
             "examples": [{"ev_soc_miss": 10}],
         },
     )
+
+    @field_validator("penalties", mode="after")
+    @classmethod
+    def validate_restart_price(
+        cls, value: dict[str, Union[float, int, str]]
+    ) -> dict[str, Union[float, int, str]]:
+        """Reject non-finite or negative restart prices before the solver runs."""
+        try:
+            price = float(value.get("ev_charge_restart_eur", 0.0))
+        except (ValueError, OverflowError) as exc:
+            raise ValueError("Invalid ev_charge_restart_eur") from exc
+        if not math.isfinite(price) or price < 0.0:
+            raise ValueError("ev_charge_restart_eur must be finite and non-negative")
+        return value
 
     @computed_field  # type: ignore[prop-decorator]
     @property

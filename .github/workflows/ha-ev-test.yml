@@ -1,0 +1,28 @@
+name: HA EV isolated test
+on:
+  push:
+    branches: [test/ha-dp-042]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'PhilJaro/EOS'
+    runs-on: ubuntu-latest
+    env:
+      UV_PROJECT_ENVIRONMENT: /home/runner/eos-venv
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --frozen --extra dev --python 3.13
+      - run: uv run --no-sync pytest -q tests/test_ohmrakel42solution.py tests/test_kernelobjectiveunits.py tests/test_searchexact.py tests/test_ohmrakel42settings.py tests/test_searchobjectivehelpers.py tests/test_planningrequestdevices.py
+      - run: docker build --build-arg BUILD_FROM=ghcr.io/home-assistant/amd64-base-debian:trixie --build-arg BUILD_VERSION=0.4.2-ev --build-arg PYTHON_VERSION=3.13 -t philjaro/eos:ev-${{ github.sha }} .
+      - run: docker save philjaro/eos:ev-${{ github.sha }} | gzip -1 > "$RUNNER_TEMP/eos.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eos-ha-amd64
+          path: ${{ runner.temp }}/eos.tar.gz
+          retention-days: 3
+          compression-level: 0
