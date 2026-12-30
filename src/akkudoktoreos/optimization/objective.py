@@ -85,7 +85,8 @@ P_IMPORT_LIMIT = 5
 P_TOTAL = 6
 P_VEHICLE_VALUE = 7
 P_RESERVE = 8
-N_PARTS = 9
+P_RESTART = 9
+N_PARTS = 10
 
 # Price of one Kelvin hour outside of the comfort band [EUR/Kh]. It has to exceed what the heat
 # that avoids it can cost so that the band behaves as a hard one. Sustained, one Kelvin hour needs
@@ -212,6 +213,7 @@ class ObjectiveSettings:
         reserve_targets: One reserve for unplanned consumption (or None) per battery; only
             its ``required_percent`` counts here (the floor is part of the battery, see
             ``StorageParams.discharge_floor_pct``).
+        vehicle_restart_eur: Price per additional charging block of a vehicle [EUR].
         vehicle_miss_eur_per_pct: Price of one percent point of missed vehicle target.
         full_charge_miss_eur_per_pct: Price of one percent point of missed full charge.
         reserve_miss_eur_per_pct_h: Price of one percent point below the reserve for one hour.
@@ -230,6 +232,7 @@ class ObjectiveSettings:
     ac_break_even_factor: float = 1.0
     import_limit_eur_per_kwh: float = DEFAULT_IMPORT_LIMIT_PENALTY_EUR_PER_KWH
     thermal: ThermalObjectiveSettings = field(default_factory=ThermalObjectiveSettings)
+    vehicle_restart_eur: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -248,6 +251,7 @@ class ObjectiveBreakdown:
     heat_terminal_eur: float = 0.0
     vehicle_value_eur: float = 0.0
     reserve_penalty_eur: float = 0.0
+    vehicle_restart_penalty_eur: float = 0.0
 
 
 @dataclass(frozen=True, eq=False)
@@ -266,6 +270,7 @@ class ObjectiveBatch:
     heat_terminal_eur: np.ndarray = field(default_factory=lambda: np.zeros(0))
     vehicle_value_eur: np.ndarray = field(default_factory=lambda: np.zeros(0))
     reserve_penalty_eur: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    vehicle_restart_penalty_eur: np.ndarray = field(default_factory=lambda: np.zeros(0))
 
 
 # Columns of the per-battery array.
@@ -766,6 +771,22 @@ def objective_parts(
 
 
 @njit
+def _restart_penalty(charge: np.ndarray, price: float) -> float:
+    """Count extra contiguous blocks of positive simulated input per vehicle [EUR]."""
+    restarts = 0
+    for row in charge:
+        seen = False
+        active = False
+        for value in row:
+            if value > 0.0 and not active:
+                if seen:
+                    restarts += 1
+                seen = True
+            active = value > 0.0
+    return price * restarts
+
+
+@njit
 def evaluate_plans(
     soc_start: np.ndarray,
     constants: np.ndarray,
@@ -808,6 +829,7 @@ def evaluate_plans(
     vehicle_values: np.ndarray,
     reserve_pct: np.ndarray,
     reserve_miss: float,
+    restart_price: float,
     parts: np.ndarray,
 ) -> None:
     """Simulate many plans from slot 0 and write the parts of their objective ``(plans, N_PARTS)``."""
@@ -884,6 +906,10 @@ def evaluate_plans(
             reserve_miss,
             parts[plan],
         )
+        if restart_price > 0.0:
+            penalty = _restart_penalty(device[batteries:, core.DV_CHARGE_RAW], restart_price)
+            parts[plan, P_RESTART] = penalty
+            parts[plan, P_TOTAL] += penalty
 
 
 class Objective:
@@ -1309,7 +1335,11 @@ class Objective:
         )
 
     def evaluate(
-        self, plan: Plan, result: SimulationResult, earlier_soc_pct: Optional[np.ndarray] = None
+        self,
+        plan: Plan,
+        result: SimulationResult,
+        earlier_soc_pct: Optional[np.ndarray] = None,
+        earlier_vehicle_power_w: Optional[np.ndarray] = None,
     ) -> ObjectiveBreakdown:
         """Return the parts of the objective of a simulated plan.
 
@@ -1317,6 +1347,8 @@ class Objective:
         ``start_slot`` on (a vehicle deadline before it is checked at the first slot).
         ``earlier_soc_pct`` is the start-of-slot state of charge of the batteries before the
         partial run ``(batteries, start_slot)`` [%]: a full charge reached there still counts.
+        ``earlier_vehicle_power_w`` supplies the unchanged prefix for counting blocks
+        across the entire horizon without simulating the prefix again.
         """
         problem = self.problem
         parts = np.zeros(N_PARTS)
@@ -1348,6 +1380,16 @@ class Objective:
             parts,
         )
         objective_parts(*call)
+        if self.settings.vehicle_restart_eur > 0.0 and problem.vehicles:
+            # A suffix alone cannot distinguish a first start from a restart.
+            power = result.vehicle_power_w
+            if result.start_slot:
+                prefix = earlier_vehicle_power_w
+                if prefix is None:
+                    prefix = simulate(problem, plan).vehicle_power_w[:, : result.start_slot]
+                power = np.concatenate((prefix, power), axis=1)
+            parts[P_RESTART] = _restart_penalty(power, self.settings.vehicle_restart_eur)
+            parts[P_TOTAL] += parts[P_RESTART]
         total = float(parts[P_TOTAL])
         comfort = protection = terminal = 0.0
         if result.thermal is not None:
@@ -1357,6 +1399,7 @@ class Objective:
             balance_eur=float(parts[P_BALANCE]),
             terminal_value_eur=float(parts[P_TERMINAL]),
             vehicle_target_penalty_eur=float(parts[P_VEHICLE]),
+            vehicle_restart_penalty_eur=float(parts[P_RESTART]),
             full_charge_penalty_eur=float(parts[P_FULL_CHARGE]),
             ac_break_even_penalty_eur=float(parts[P_BREAK_EVEN]),
             import_limit_penalty_eur=float(parts[P_IMPORT_LIMIT]),
@@ -1409,6 +1452,7 @@ class Objective:
             curve_y,
             clamp,
             *rest,
+            self.settings.vehicle_restart_eur,
             parts,
         )
         evaluate_plans(*call)
@@ -1425,6 +1469,7 @@ class Objective:
             balance_eur=parts[:, P_BALANCE].copy(),
             terminal_value_eur=parts[:, P_TERMINAL].copy(),
             vehicle_target_penalty_eur=parts[:, P_VEHICLE].copy(),
+            vehicle_restart_penalty_eur=parts[:, P_RESTART].copy(),
             full_charge_penalty_eur=parts[:, P_FULL_CHARGE].copy(),
             ac_break_even_penalty_eur=parts[:, P_BREAK_EVEN].copy(),
             import_limit_penalty_eur=parts[:, P_IMPORT_LIMIT].copy(),
@@ -1449,6 +1494,7 @@ class Objective:
             balance_eur=column("balance_eur"),
             terminal_value_eur=column("terminal_value_eur"),
             vehicle_target_penalty_eur=column("vehicle_target_penalty_eur"),
+            vehicle_restart_penalty_eur=column("vehicle_restart_penalty_eur"),
             full_charge_penalty_eur=column("full_charge_penalty_eur"),
             ac_break_even_penalty_eur=column("ac_break_even_penalty_eur"),
             import_limit_penalty_eur=column("import_limit_penalty_eur"),

@@ -486,7 +486,9 @@ class DeviceSearch:
         result = simulate(self.problem, plan, slot, self._sim.soc_wh[:, slot], thermal)
         self._stats.partial_simulations += 1
         earlier = self._sim.soc_pct[:, :slot]
-        return self.objective.evaluate(plan, result, earlier).total_eur
+        return self.objective.evaluate(
+            plan, result, earlier, self._sim.vehicle_power_w[:, :slot]
+        ).total_eur
 
     def _consider(self, candidate: Plan, kind: str, *, preserve_grid_limit: bool = False) -> bool:
         """The guard: take the candidate if the exact objective falls; return whether it was taken.

@@ -1346,6 +1346,8 @@ def build_outcome(
         "heat_terminal_eur": breakdown.heat_terminal_eur,
         "total_eur": breakdown.total_eur,
     }
+    if task.objective.vehicle_restart_eur > 0.0:
+        parts["vehicle_restart_penalty_eur"] = breakdown.vehicle_restart_penalty_eur
     if any(target is not None for target in task.objective.reserve_targets):
         # Only with a reserve, so the objective of other plans stays as it was.
         parts["reserve_penalty_eur"] = breakdown.reserve_penalty_eur

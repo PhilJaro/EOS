@@ -92,7 +92,11 @@ The energy management can be run in three modes:
 - **interval_sec** sets the control slot to 3600 seconds (one hour) or 900 seconds (15 minutes).
 - **tail_horizon_hours** sets the extra forecast lookahead for valuing stored energy.
 - **penalties** sets the prices of missed vehicle and full-charge targets and unprofitable
-  AC charging.
+  AC charging. Set `optimization.penalties.ev_charge_restart_eur` to a non-negative
+  amount in EUR per additional charging block per vehicle (default `0`, disabled).
+  A change between positive rates does not start a new block. The first block in the
+  planning horizon is free. This preference can reduce interruptions, not predict
+  contactor cycles or actual wake-ups. It changes the objective, not the energy bill.
 - **search** sets search effort and the optional time budget.
 
 ### Device simulation configuration
