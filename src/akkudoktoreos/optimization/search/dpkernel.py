@@ -203,6 +203,17 @@ def _usable(
 
 
 @njit
+def _apply_deadline(
+    layer: np.ndarray, nodes: np.ndarray, target_wh: float, per_wh: float, vehicle_value: np.ndarray
+) -> None:
+    """Apply the same deadline to each charge history at the start of the slot."""
+    for i in range(len(nodes)):
+        layer[i] += max(target_wh - nodes[i], 0.0) * per_wh
+        if vehicle_value.shape[0] > 0:
+            layer[i] -= stored_energy_value(vehicle_value, nodes[i])
+
+
+@njit
 def solve_single(
     kern: tuple[Any, ...],
     storage: int,
@@ -235,6 +246,7 @@ def solve_single(
     flag_last: int,
     reserve_wh: np.ndarray,
     reserve_per_wh: float,
+    restart_eur: float,
     chosen: np.ndarray,
 ) -> float:
     """Plan one storage; write the chosen action per slot into ``chosen`` and return its value.
@@ -279,6 +291,7 @@ def solve_single(
             horizon [Wh]; empty for none. ``reserve_per_wh`` applies to the shortfall of the
             state of charge below it, as the objective counts it.
         reserve_per_wh: Penalty of a missing Wh of the reserve at one slot start [EUR].
+        restart_eur: Cost of each vehicle charging block after the first [EUR].
         chosen: Result ``(slots, 4)``.
 
     Returns:
@@ -293,6 +306,13 @@ def solve_single(
     one = make_one_slot_arrays(storages, batteries)
     soc = np.zeros(storages)
     value = np.zeros((slots + 1, count))
+    # value: no charge yet. Only priced EVs need costs for the two other histories.
+    price_starts = is_vehicle and restart_eur > 0.0
+    charging = np.empty_like(value) if price_starts else value
+    paused = np.empty_like(value) if price_starts else value
+    if price_starts:
+        charging[slots] = value_end
+        paused[slots] = value_end
     # Layer of the full charge not yet reached (only up to position ``flag_last``).
     flagged = flag_target_wh > 0.0 and flag_last > 0
     reserved = reserve_wh.shape[0] > 0
@@ -314,11 +334,17 @@ def solve_single(
         if is_vehicle and only_idle:
             for i in range(count):
                 value[slot, i] = value[slot + 1, i]
+                if price_starts:
+                    charging[slot, i] = paused[slot, i] = paused[slot + 1, i]
             if slot == deadline:
-                for i in range(count):
-                    value[slot, i] += max(penalty_target_wh - nodes[i], 0.0) * penalty_per_wh
-                    if vehicle_value.shape[0] > 0:
-                        value[slot, i] -= stored_energy_value(vehicle_value, nodes[i])
+                _apply_deadline(
+                    value[slot], nodes, penalty_target_wh, penalty_per_wh, vehicle_value
+                )
+                if price_starts:
+                    _apply_deadline(
+                        paused[slot], nodes, penalty_target_wh, penalty_per_wh, vehicle_value
+                    )
+                    charging[slot] = paused[slot]
             continue
         _load_slot(
             slot,
@@ -343,6 +369,7 @@ def solve_single(
         for i in range(count):
             best = math.inf
             best_open = math.inf
+            best_charge = best_pause = math.inf
             for action in range(actions):
                 if valid[slot, action] == 0:
                     continue
@@ -355,6 +382,14 @@ def solve_single(
                 soc[storage] = nodes[i]
                 _set_action(one, storage, batteries, values[slot, action])
                 cost = _run_slot(kern, slot, soc, one, batteries, import_penalty_per_wh)
+                if price_starts:
+                    # Reuse the same simulated transition for all three histories.
+                    if one[O_DEVICE][storage, core.DV_CHARGE_RAW, 0] > 0.0:
+                        future = interpolate(nodes, charging[slot + 1], soc[storage], False)
+                        best_charge = min(best_charge, cost + extra[slot, action] + future)
+                        continue
+                    future = interpolate(nodes, paused[slot + 1], soc[storage], False)
+                    best_pause = min(best_pause, cost + extra[slot, action] + future)
                 total = (
                     cost
                     + extra[slot, action]
@@ -373,6 +408,10 @@ def solve_single(
                         )
                     if total_open < best_open:
                         best_open = total_open
+            if price_starts:
+                charging[slot, i] = min(best_charge, best_pause)
+                paused[slot, i] = min(best_charge + restart_eur, best_pause)
+                best = min(best, best_charge)
             value[slot, i] = best
             if track:
                 open_value[slot, i] = best_open
@@ -384,13 +423,18 @@ def solve_single(
                 if track:
                     open_value[slot, i] += missing
         if slot == deadline:
-            for i in range(count):
-                value[slot, i] += max(penalty_target_wh - nodes[i], 0.0) * penalty_per_wh
-                if vehicle_value.shape[0] > 0:
-                    value[slot, i] -= stored_energy_value(vehicle_value, nodes[i])
+            _apply_deadline(value[slot], nodes, penalty_target_wh, penalty_per_wh, vehicle_value)
+            if price_starts:
+                _apply_deadline(
+                    charging[slot], nodes, penalty_target_wh, penalty_per_wh, vehicle_value
+                )
+                _apply_deadline(
+                    paused[slot], nodes, penalty_target_wh, penalty_per_wh, vehicle_value
+                )
 
     # Forward pass from the true state: all actions are evaluated again at the actual state.
     state = soc_start
+    seen = previous = False
     total_value = 0.0
     reached = (not flagged) or soc_start >= flag_target_wh - 1e-6
     for slot in range(slots):
@@ -411,6 +455,7 @@ def solve_single(
         best = math.inf
         best_action = -1
         best_state = state
+        charge_now = best_charge_now = False
         best_cost = 0.0
         for action in range(actions):
             if valid[slot, action] == 0:
@@ -425,7 +470,13 @@ def solve_single(
             _set_action(one, storage, batteries, values[slot, action])
             cost = _run_slot(kern, slot, soc, one, batteries, import_penalty_per_wh)
             cost += extra[slot, action]
-            if reached or slot >= flag_last:
+            if price_starts:
+                charge_now = one[O_DEVICE][storage, core.DV_CHARGE_RAW, 0] > 0.0
+                if charge_now and seen and not previous:
+                    cost += restart_eur
+                layer = charging if charge_now else (paused if seen else value)
+                total = cost + interpolate(nodes, layer[slot + 1], soc[storage], False)
+            elif reached or slot >= flag_last:
                 total = cost + interpolate(nodes, value[slot + 1], soc[storage], False)
             elif soc[storage] >= flag_target_wh - 1e-6:
                 total = cost + interpolate(nodes, value[slot + 1], soc[storage], False)
@@ -435,12 +486,15 @@ def solve_single(
                 best = total
                 best_action = action
                 best_state = soc[storage]
+                best_charge_now = charge_now
                 best_cost = cost
         if best_action < 0:
             return math.inf
         for column in range(4):
             chosen[slot, column] = values[slot, best_action, column]
         state = best_state
+        previous = best_charge_now
+        seen = seen or previous
         if state >= flag_target_wh - 1e-6:
             reached = True
         total_value += best_cost

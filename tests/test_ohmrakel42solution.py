@@ -215,6 +215,22 @@ class TestBuildOutcome:
         with pytest.raises(ValueError, match="Battery bat1, slot 3.*PV charging switched off"):
             build_outcome(task, plan, result, breakdown, breakdown, {}, warm_started=False)
 
+    @pytest.mark.asyncio
+    async def test_restart_price_in_solution(
+        self, config_eos: ConfigEOS, fake_measurement: Any
+    ) -> None:
+        """The objective explains the extra cost only when the preference is enabled."""
+        task = await resolve_task(config_eos, MANY_DEVICES, SOC)
+        plan = Plan.idle(task.problem)
+        plan.vehicle_charge[0, :3] = [1.0, 0.0, 1.0]
+        before = _outcome(task, plan).solution.objective
+        assert "vehicle_restart_penalty_eur" not in before
+        priced = replace(task, objective=replace(task.objective, vehicle_restart_eur=0.05))
+        after = _outcome(priced, plan).solution.objective
+        assert after["vehicle_restart_penalty_eur"] == pytest.approx(0.05)
+        assert after["total_eur"] == pytest.approx(before["total_eur"] + 0.05)
+        assert after["balance_eur"] == before["balance_eur"]
+
 
 def _outcome(task: Any, plan: Plan) -> Any:
     from akkudoktoreos.optimization.objective import Objective as _Objective

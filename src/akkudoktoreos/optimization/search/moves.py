@@ -274,6 +274,7 @@ class MoveContext:
             flag_last,
             reserve_wh,
             reserve_per_wh,
+            self.objective.settings.vehicle_restart_eur,
             chosen,
         )
         if not np.isfinite(value):

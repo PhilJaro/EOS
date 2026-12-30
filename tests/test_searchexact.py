@@ -29,6 +29,96 @@ from akkudoktoreos.optimization.search.moves import MoveContext
 TOLERANCE = 1e-9
 
 
+class TestVehicleRestartSearch:
+    """Check pricing of additional vehicle charging blocks."""
+
+    @pytest.mark.parametrize(
+        ("price", "gap", "compact"), [(0.0, 0.05, False), (0.01, 0.05, True), (0.01, 10.0, False)]
+    )
+    def test_restart_tradeoff(self, price: float, gap: float, compact: bool) -> None:
+        """Only bridge a short gap if the avoided restart penalties justify its cost."""
+        goal = 21.0 + 4 * 2760 * 0.931 / 62000 * 100
+        spec = sc.Vehicle(62000.0, 21.0, 11040.0, 0, 8, goal)
+        problem, objective = sc.build(
+            tiny_series(3, 8), "A", slots=8, batteries=(), vehicles=(spec,)
+        )
+        unit = replace(
+            problem.vehicles[0],
+            charge_rates=(0.0, 1.0),
+            charging_efficiency=0.931,
+            max_soc_pct=goal,
+        )
+        prices = np.array([26.35, 29, 29, 29, 26.35, 26.35, 26.35 + gap, 26.35])
+        problem = replace(
+            problem,
+            vehicles=(unit,),
+            slot_duration_h=0.25,
+            pv_wh=np.zeros(8),
+            load_wh=np.zeros(8),
+            import_price_per_wh=prices / 100000,
+            feed_in_tariff_per_wh=np.zeros(8),
+        )
+        settings = replace(
+            objective.settings,
+            vehicle_targets=(VehicleTarget(goal, None),),
+            vehicle_restart_eur=price,
+        )
+        result = DeviceSearch(problem, Objective(problem, settings)).solve()
+        power = simulate(problem, result.plan).vehicle_power_w[0]
+        np.testing.assert_array_equal(
+            np.flatnonzero(power), [4, 5, 6, 7] if compact else [0, 4, 5, 7]
+        )
+        np.testing.assert_allclose(power.sum() * 0.25, 11040.0)
+        assert result.violations == []
+        assert all(b < a for a, b in zip(result.trace, result.trace[1:]))
+        if compact:
+            # If the plug is unavailable in the gap, the cheaper compact run is infeasible.
+            plugged = tuple(slot != 6 for slot in range(8))
+            blocked = replace(problem, vehicles=(replace(unit, available=plugged),))
+            other = DeviceSearch(blocked, Objective(blocked, settings)).solve()
+            actual = simulate(blocked, other.plan).vehicle_power_w[0]
+            np.testing.assert_array_equal(np.flatnonzero(actual), [0, 4, 5, 7])
+
+    @pytest.mark.parametrize("deadline", [3, 4, None])
+    def test_restart_dp_matches_enumeration(self, deadline: Optional[int]) -> None:
+        """A forced pause separates cheap slots; the deadline may fall in that pause."""
+        spec = sc.Vehicle(10000.0, 20.0, 4000.0, 0, 5, 40.0)
+        problem, objective = sc.build(
+            tiny_series(2, 5), "A", slots=5, batteries=(), vehicles=(spec,)
+        )
+        unit = replace(
+            problem.vehicles[0],
+            charge_rates=(0.0, 0.5, 1.0),
+            charging_efficiency=1.0,
+            available=(True, True, True, False, True),
+            max_soc_pct=40.0,
+        )
+        problem = replace(
+            problem,
+            vehicles=(unit,),
+            pv_wh=np.zeros(5),
+            load_wh=np.zeros(5),
+            import_price_per_wh=np.array([20, 23, 21, 20, 20]) / 100000,
+        )
+        settings = replace(
+            objective.settings,
+            vehicle_targets=(VehicleTarget(40.0, deadline),),
+            vehicle_restart_eur=0.05,
+        )
+        objective = Objective(problem, settings)
+        start = Plan.idle(problem)
+        moves = MoveContext(problem, objective, SearchSettings(soc_nodes_max=41))
+        plan = moves.plan_single(start, simulate(problem, start), 0)
+        assert plan is not None
+        plans = []
+        for combo in itertools.product(unit.charge_rates, repeat=4):
+            trial = Plan.idle(problem)
+            trial.vehicle_charge[0, [0, 1, 2, 4]] = combo
+            plans.append(trial)
+        actual = objective.evaluate(plan, simulate(problem, plan))
+        assert actual.total_eur == pytest.approx(best_of(objective, plans), abs=TOLERANCE)
+
+
 def tiny_series(seed: int, slots: int) -> sc.Series:
     """Return a short synthetic day with PV, a price peak and a varying load."""
     rng = np.random.default_rng(seed)
