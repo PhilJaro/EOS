@@ -1,0 +1,26 @@
+name: Isolated EV timing
+on:
+  push:
+    branches: [ci/ev-dp-timing]
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      NUMBA_DISABLE_JIT: '0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13.15'
+      - run: pip install uv && uv sync --locked --extra dev --no-install-project
+      - run: |
+          git worktree add --detach ../baseline cd712c750ebeb8c987659cccb87274ebdb7bc134
+          PYTHONPATH=../baseline/src:../baseline/tests .venv/bin/python -u ev_timing.py base
+          PYTHONPATH=src:tests .venv/bin/python -u ev_timing.py patch
